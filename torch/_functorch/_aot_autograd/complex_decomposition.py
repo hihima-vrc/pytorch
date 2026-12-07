@@ -63,25 +63,39 @@ def _maybe_unwrap(value: Any) -> Any:
 
 def _unwrap_output(value: Any, meta: Any) -> Any:
     """
-    Unwrap a graph output, restoring the strides of non-contiguous, non-overlapping and
-    dense `ComplexTensor` outputs. The storage offset is not restored, and Inductor only
-    matches the stride order.
+    Unwrap a graph output, restoring the conj/neg bits of `ComplexTensor` outputs, and the
+    strides of non-contiguous, non-overlapping and dense ones. The storage offset is not
+    restored, and Inductor only matches the stride order.
     """
+    if not isinstance(value, ComplexTensor) or not isinstance(meta, Tensor):
+        return _maybe_unwrap(value)
+    # The storage of a conj/neg view holds the conjugated/negated values, which the view
+    # bits then undo.
+    re, im = value.re, value.im
+    if meta.is_neg():
+        re, im = -re, -im
+    if meta.is_conj():
+        im = -im
     if (
-        not isinstance(value, ComplexTensor)
-        or not isinstance(meta, Tensor)
-        or free_unbacked_symbols(meta)
+        free_unbacked_symbols(meta)
         or meta.is_contiguous()
         or not is_non_overlapping_and_dense_or_false(meta)
     ):
         # Contiguous outputs skip `copy_strided`: its Inductor lowering fails on symbolic
         # strides such as `2*Max(1, s0)`.
-        return _maybe_unwrap(value)
-    real = torch.stack([value.re, value.im], dim=-1)
-    real = torch.ops.prims.copy_strided(real, [2 * s for s in meta.stride()] + [1])
-    out = torch.view_as_complex(real)
-    # Hide the alias of the real temporary, so the output is not an autograd view.
-    return torch.ops.aten._unsafe_view(out, out.shape)
+        out = torch.complex(torch.resolve_neg(re), torch.resolve_neg(im))
+    else:
+        real = torch.stack([re, im], dim=-1)
+        real = torch.ops.prims.copy_strided(real, [2 * s for s in meta.stride()] + [1])
+        out = torch.view_as_complex(real)
+    if meta.is_neg():
+        out = torch.ops.aten._neg_view(out)
+    if meta.is_conj():
+        out = torch.ops.aten._conj(out)
+    if out._is_view():
+        # Hide the alias of the temporary, so the output is not an autograd view.
+        out = torch.ops.aten._unsafe_view(out, out.shape)
+    return out
 
 
 def _is_view(node: Any) -> bool:
