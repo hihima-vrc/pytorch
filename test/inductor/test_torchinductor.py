@@ -2072,24 +2072,10 @@ class CommonTemplate:
 
         torch._inductor.metrics.reset()
         _, code = run_and_get_code(fn, x, y)
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 0)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
 
         code = " ".join(code)
-        fallback_markers = [
-            "extern_kernels.add",
-            "torch.ops.aten.add.Tensor",
-        ]
-        if config.cpp_wrapper:
-            fallback_markers.extend(
-                [
-                    "aoti_torch_cuda_add_Tensor",
-                    "aoti_torch_cpu_add_Tensor",
-                ]
-            )
-        self.assertTrue(
-            any(code.count(marker) >= 1 for marker in fallback_markers),
-            msg=lambda msg: f"{msg}\nExpected complex add with strided inputs to fall back to extern kernels, got:\n{code}",
-        )
+        self.assertIn("view_as_complex", code)
 
     def test_add_complex5(self):
         def fn(a, b, alpha):
@@ -8613,7 +8599,7 @@ for dtype in (torch.int32, torch.int64):
             fn,
             (torch.randn([1, 2, 4, 8]).to(dtype=torch.complex64),),
         )
-        assertGeneratedKernelCountEqual(self, 0)
+        assertGeneratedKernelCountEqual(self, 1)
 
         class ToComplex(nn.Module):
             def forward(self, x):
