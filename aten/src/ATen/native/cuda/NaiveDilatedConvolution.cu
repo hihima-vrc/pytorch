@@ -268,9 +268,16 @@ void slow_conv_dilated_all_cuda_template(
               /* For gemm argument derivation, see
                  slow_conv_dilated_all_cuda_template in
                  ATen/native/DilatedConvolution.cpp */
-              for (int n = 0; n < nOutputPlane; n++) {
-                output_n.select(0, n).fill_(bias[n]);
-              }
+              // Broadcast the bias over the spatial dims with a single
+              // copy_, as slow_conv2d_forward does. A per-plane
+              // fill_(bias[n]) loop issues one tiny copy per output
+              // plane; when each plane holds a single element (e.g.
+              // patchify-shaped Conv3d) every one of those copies is
+              // memcpy-eligible, flooding the runtime with 1-element
+              // device-to-device memcpys.
+              std::vector<int64_t> bias_shape(dim + 1, 1);
+              bias_shape[0] = -1;
+              output_n.copy_(bias.view(bias_shape));
             }
             // Extract columns:
             hvol2col<scalar_t, dim>(
