@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import math
 from functools import partial
 from unittest import mock, skipIf
 
@@ -20,8 +21,11 @@ from torch._inductor.lowering import make_fallback, make_pointwise, register_low
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import ops
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import skipIfRocm
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_utils import parametrize, skipIfRocm
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
@@ -397,6 +401,156 @@ class TestJaggedAtenLowerings(InductorTestCase):
                     code, "torch.ops.aten._padded_dense_to_jagged_forward.default("
                 )
             )
+
+    @dtypes(torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int64)
+    @parametrize("values_ndim", (1, 2))
+    @parametrize("dynamic", (False, True))
+    def test_jagged_to_padded_dtype(self, device, dtype, values_ndim, dynamic):
+        values = torch.arange(33, device=device, dtype=torch.int64).reshape(11, 3)
+        if dtype == torch.int64:
+            values = values + 2**40 + 1
+        values = values.to(dtype)
+        if values_ndim == 1:
+            values = values[:, 0]
+        offsets = torch.tensor([0, 2, 2, 8, 11], device=device)
+
+        def fn(values, offsets):
+            return torch.ops.aten._jagged_to_padded_dense_forward(
+                values + 1, [offsets], [4], -1.0
+            )
+
+        expected = fn(values, offsets)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True, dynamic=dynamic), values, offsets
+        )
+        self.assertEqual(actual.dtype, dtype)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        native_call = "torch.ops.aten._jagged_to_padded_dense_forward.default("
+        fused = values_ndim == 2 and has_backend_feature(
+            torch.device(device), BackendFeature.INDIRECT_INDEXING
+        )
+        self.assertEqual(_has_aten_fallback_call(code, native_call), not fused)
+
+    @dtypes(torch.bool, torch.int8, torch.int32, torch.int64)
+    @parametrize("padding", (float("nan"), float("inf"), -float("inf"), float(2**63)))
+    def test_jagged_to_padded_integer_padding(self, device, dtype, padding):
+        values = torch.arange(33, device=device, dtype=torch.int64).reshape(11, 3)
+        values = values.to(dtype)
+        offsets = torch.tensor([0, 2, 2, 8, 11], device=device)
+
+        def fn(values, offsets):
+            values = values.logical_not() if dtype == torch.bool else values + 1
+            return torch.ops.aten._jagged_to_padded_dense_forward(
+                values, [offsets], [4], padding
+            )
+
+        expected = fn(values, offsets)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True, dynamic=False), values, offsets
+        )
+        self.assertEqual(actual.dtype, dtype)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        # Eager clamps infinite padding to the dtype's limits; NaN and
+        # out-of-range padding keep the native conversion.
+        fused = (dtype == torch.bool or math.isinf(padding)) and has_backend_feature(
+            torch.device(device), BackendFeature.INDIRECT_INDEXING
+        )
+        self.assertEqual(
+            _has_aten_fallback_call(
+                code, "torch.ops.aten._jagged_to_padded_dense_forward.default("
+            ),
+            not fused,
+        )
+
+    @dtypes(torch.int8, torch.uint8)
+    @parametrize("padding", (127.9, -128.9, 255.5, -0.9))
+    def test_jagged_to_padded_integer_padding_truncation(self, device, dtype, padding):
+        values = torch.arange(33, device=device, dtype=dtype).reshape(11, 3)
+        offsets = torch.tensor([0, 2, 2, 8, 11], device=device)
+
+        def fn(values, offsets):
+            return torch.ops.aten._jagged_to_padded_dense_forward(
+                values + 1, [offsets], [4], padding
+            )
+
+        expected = fn(values, offsets)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True, dynamic=False), values, offsets
+        )
+        self.assertEqual(actual.dtype, dtype)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        # Padding truncates toward zero, like eager's static_cast. Only a
+        # truncated value outside the dtype's range keeps the native op.
+        bounds = torch.iinfo(dtype)
+        in_range = bounds.min <= int(padding) <= bounds.max
+        if in_range:
+            # The second sequence is empty, so its rows are all padding.
+            self.assertEqual(actual[1], torch.full_like(actual[1], int(padding)))
+        fused = in_range and has_backend_feature(
+            torch.device(device), BackendFeature.INDIRECT_INDEXING
+        )
+        self.assertEqual(
+            _has_aten_fallback_call(
+                code, "torch.ops.aten._jagged_to_padded_dense_forward.default("
+            ),
+            not fused,
+        )
+
+    @dtypes(torch.bool, torch.int64)
+    def test_padded_dense_to_jagged_dtype(self, device, dtype):
+        if device != "cpu" and dtype == torch.bool:
+            self.skipTest("native padded-to-jagged has no Boolean GPU kernel")
+        dense = (torch.arange(24, device=device).reshape(4, 3, 2) % 3).to(dtype)
+        offsets = torch.tensor([0, 2, 2, 5, 8], device=device)
+
+        def fn(dense, offsets):
+            return torch.ops.aten._padded_dense_to_jagged_forward(dense, [offsets], 8)
+
+        actual = torch.compile(fn, fullgraph=True)(dense, offsets)
+        self.assertEqual(actual.dtype, dtype)
+        self.assertEqual(actual, fn(dense, offsets), atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("midpoint", (False, True))
+    @parametrize("dynamic", (False, True))
+    def test_jagged_to_padded_padding_consumers(self, device, dtype, midpoint, dynamic):
+        values = torch.arange(33, device=device, dtype=dtype).reshape(11, 3)
+        offsets = torch.tensor([0, 2, 2, 8, 11], device=device)
+
+        def fractional_fn(values, offsets):
+            padded = torch.ops.aten._jagged_to_padded_dense_forward(
+                values + 1, [offsets], [4], 0.1
+            )
+            return padded > 0.1, padded == 0.1
+
+        # Rounds to 1.0 through float32, as CUDA and x86 CPU kernels convert,
+        # but above 1.0 when converted directly from double.
+        midpoints = {
+            torch.float16: 1 + 2**-11 + 2**-25,
+            torch.bfloat16: 1 + 2**-8 + 2**-30,
+        }
+
+        def midpoint_fn(values, offsets):
+            padded = torch.ops.aten._jagged_to_padded_dense_forward(
+                values + 1, [offsets], [4], midpoints[dtype]
+            )
+            return padded > 1.0, padded == 1.0
+
+        fn = midpoint_fn if midpoint else fractional_fn
+        expected = fn(values, offsets)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True, dynamic=dynamic), values, offsets
+        )
+        self.assertEqual(actual, expected)
+        fused = has_backend_feature(
+            torch.device(device), BackendFeature.INDIRECT_INDEXING
+        )
+        self.assertEqual(
+            _has_aten_fallback_call(
+                code, "torch.ops.aten._jagged_to_padded_dense_forward.default("
+            ),
+            not fused,
+        )
 
 
 class TestJaggedOutOfTreeBackend(InductorTestCase):

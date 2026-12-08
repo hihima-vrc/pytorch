@@ -1,8 +1,12 @@
 # mypy: allow-untyped-defs
 
+import math
+
 import sympy
 
 import torch
+from torch._prims_common import dtype_to_type, is_integer_dtype
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from .codegen.common import BackendFeature
 from .ir import Pointwise, TensorBox
@@ -108,11 +112,14 @@ def jagged_idx_to_dense_idx(
 
 
 def register_jagged_ops():
+    """Register jagged conversions with pointwise lowerings and native fallbacks."""
     # Avoid circular import by importing here
     from .lowering import fallback_handler, is_integer_type, register_lowering
 
     # pyre-ignore[56]
-    @register_lowering(torch.ops.aten._jagged_to_padded_dense_forward.default)
+    @register_lowering(
+        torch.ops.aten._jagged_to_padded_dense_forward.default, type_promotion_kind=None
+    )
     def _jagged_to_padded_dense_forward(
         jagged_values: TensorBox,
         jagged_offsets: list[TensorBox],
@@ -124,11 +131,31 @@ def register_jagged_ops():
 
         jagged_values_size = jagged_values.get_size()
 
+        padding = None
+        integer_padding_supported = True
+        if dtype == torch.bool or is_integer_dtype(dtype):
+            if math.isinf(padding_value):
+                # Eager's _get_padding_value clamps infinite padding to the
+                # dtype's max/lowest (True/False for Boolean values).
+                if dtype == torch.bool:
+                    padding = padding_value > 0
+                else:
+                    bounds = torch.iinfo(dtype)
+                    padding = bounds.max if padding_value > 0 else bounds.min
+            elif dtype != torch.bool:
+                # Converting NaN or out-of-range padding is undefined in C++,
+                # so keep the native kernel's conversion.
+                bounds = torch.iinfo(dtype)
+                integer_padding_supported = not math.isnan(padding_value) and (
+                    bounds.min <= int(padding_value) <= bounds.max
+                )
+
         # only handle the common case of a single jagged dimension
         # The fused kernel needs indirect_indexing + masked; backends that
         # can't codegen those (e.g. Pallas) must fall back.
         if (
-            len(jagged_offsets) != 1
+            not integer_padding_supported
+            or len(jagged_offsets) != 1
             or not V.graph.has_feature(jagged_values, BackendFeature.INDIRECT_INDEXING)
             or device != jagged_offsets[0].get_device()
             or len(jagged_values_size) != 2
@@ -155,6 +182,29 @@ def register_jagged_ops():
         jagged_len = jagged_values_size[0]
 
         output_size = [batch_size, max_seq_len, embedding_len]
+        if padding is None:
+            padding = dtype_to_type(dtype)(padding_value)
+        if dtype in (torch.float16, torch.bfloat16):
+            # Round like eager before fusion, so consumers observe the output
+            # dtype's value. Eager pads with static_cast<scalar_t>(double) in
+            # _get_padding_value. That rounds through float32 on CUDA (other
+            # devices are assumed to match), but on CPU it depends on the
+            # platform (ARM converts float16 directly), so ask the CPU kernel,
+            # which eager on CPU needs for this dtype anyway.
+            with unset_fake_temporarily():
+                if device.type == "cpu":
+                    padding = torch.ops.aten._jagged_to_padded_dense_forward(
+                        torch.empty(0, dtype=dtype, device="cpu"),
+                        [torch.zeros(2, dtype=torch.int64, device="cpu")],
+                        [1],
+                        padding_value,
+                    ).item()
+                else:
+                    padding = (
+                        torch.tensor(padding_value, dtype=torch.float32, device="cpu")
+                        .to(dtype)
+                        .item()
+                    )
 
         values_loader = jagged_values.make_loader()
         offsets_loader = offsets.make_loader()
@@ -175,7 +225,7 @@ def register_jagged_ops():
                     end_idx,
                 ),
                 lambda: values_loader([jagged_idx, emb_idx]),
-                padding_value,
+                padding,
             )
 
         return Pointwise.create(
@@ -261,7 +311,9 @@ def register_jagged_ops():
         )
 
     # pyre-ignore[56]
-    @register_lowering(torch.ops.aten._padded_dense_to_jagged_forward)
+    @register_lowering(
+        torch.ops.aten._padded_dense_to_jagged_forward, type_promotion_kind=None
+    )
     def _dense_to_jagged_forward(
         dense: TensorBox,
         jagged_offsets: list[TensorBox],
